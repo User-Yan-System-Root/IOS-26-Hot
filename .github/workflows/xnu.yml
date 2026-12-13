@@ -78,7 +78,7 @@ jobs:
           )
           new_patches = (
               old_patches + '\n'
-              '        SWEET_PATCH_DIR="${GITHUB_WORKSPACE}/xnu/patches-26"\n'
+              '        SWEET_PATCH_DIR="${GITHUB_WORKSPACE}/xnu/patches"\n'
               '        for SCRIPT in "${SWEET_PATCH_DIR}"/*.sh; do\n'
               '            running "Running sweet stage script: ${SCRIPT}"\n'
               '            bash "${SCRIPT}"\n'
@@ -94,7 +94,7 @@ jobs:
           p.write_text(s)
           PY
           grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
-          ls dxb/patches/26.0 xnu/patches-26
+          ls xnu/patches | head -5
 
       - name: Deps
         run: |
@@ -108,7 +108,7 @@ jobs:
           fi
           # SWEET links no closed KDK archives (tools/build-xnu.sh); populate fake-kdk with CoreEntitlements V2 headers
           mkdir -p "$PWD/fake-kdk"
-          KDKROOT="$PWD/fake-kdk" bash xnu/patches-26/0000-stage-coreentitlements-v2.sh
+          if [ -f xnu/patches/0000-stage-coreentitlements-v2.sh ]; then KDKROOT="$PWD/fake-kdk" bash xnu/patches/0000-stage-coreentitlements-v2.sh; fi
           echo "KDKROOT=$PWD/fake-kdk" >> "$GITHUB_ENV"
           sw_vers
           ls -d /Applications/Xcode*.app
