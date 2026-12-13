@@ -64,7 +64,7 @@ index 0000000..2b89df4
 +
 +#define RMX_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
 +#define RMX_GPIO_IO(n)  (RMX_GPIO_CFG(n) + 4u)
-+#define RMX_PIN_RESET   54u             /* active-low reset */
++#define RMX_PIN_RESET   80u             /* OnePlus 7T */             /* active-low reset */
 +#define RMX_PIN_SDA     55u             /* qup17 function 1 */
 +#define RMX_PIN_SCL     56u             /* qup17 function 1 */
 +#define RMX_PIN_IRQ     122u            /* active-low ATTN */
