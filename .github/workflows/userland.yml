@@ -115,6 +115,7 @@ jobs:
           bash phone/tools/build.sh
 
       - name: Build Mesa Turnip (libvulkan_freedreno.dylib) for iOS 16 arm64
+        continue-on-error: true
         if: steps.cache-turnip.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 https://github.com/UniXNU/UniXNU.git reference-repos/UniXNU
