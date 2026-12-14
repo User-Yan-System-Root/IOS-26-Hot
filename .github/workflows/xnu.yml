@@ -24,7 +24,7 @@ on:
 
 concurrency:
   group: xnu-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false   # 不要互相取消：这张工作流跑一次要很久，被取消等于白等
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
