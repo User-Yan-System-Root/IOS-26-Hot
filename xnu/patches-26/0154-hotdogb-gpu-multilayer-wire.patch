@@ -1,0 +1,121 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -568,8 +568,116 @@
+ AppleCLCD::presentGPU(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104), layer = 0;
+-	if (mask == 0 || (mask & (mask - 1))) {
+-		return gpu_fallback(0, "not exactly one layer");
++	if (mask == 0) {
++		return gpu_fallback(0, "no layers");
++	}
++	if (mask & (mask - 1)) {
++		/*
++		 * Phase B: several layers.  Route them all through the GPU instead of the CPU
++		 * compositor, so the touch mapping keeps using the GPU fit geometry every frame.
++		 * The single-layer path below is deliberately left untouched.
++		 */
++		const uint32_t fw = (uint32_t)fLogicalW, fh = (uint32_t)fLogicalH;
++		if (fw == 0 || fh == 0) {
++			return gpu_fallback(8, "no logical size");
++		}
++		uint32_t fdw, fdh;
++		if ((uint64_t)fw * PANEL_H <= (uint64_t)PANEL_W * fh) {
++			fdh = PANEL_H;
++			fdw = (uint32_t)(((uint64_t)fw * PANEL_H + fh / 2) / fh);
++		} else {
++			fdw = PANEL_W;
++			fdh = (uint32_t)(((uint64_t)fh * PANEL_W + fw / 2) / fw);
++		}
++		const uint32_t fdx = (PANEL_W - fdw) / 2, fdy = (PANEL_H - fdh) / 2;
++		struct sweet_layer ly[SWEET_FB_LAYERS];
++		unsigned nl = 0;
++		for (uint32_t l = 0; l < SWEET_FB_LAYERS && nl < SWEET_FB_LAYERS; l++) {
++			if (!(mask & (1u << l))) {
++				continue;
++			}
++			uint32_t lid = get32(rec, 0x54 + 4 * l);
++			SweetSurface *ls = lid ? sweet_surface_copy(lid) : NULL;
++			if (ls == NULL || ls == fSurface || ls->memory == NULL) {
++				OSSafeReleaseNULL(ls);
++				continue;
++			}
++			uint64_t lkey = ((uint64_t)lid << 48) ^ (uint64_t)(uintptr_t)ls->memory;
++			int lslot = sweet_gpu_surface_slot(lkey);
++			bool ldirty = ls->takeCpuDirty();
++			if (lslot < 0) {
++				if (ls->memory->prepare() != kIOReturnSuccess) {
++					ls->release();
++					continue;
++				}
++				static uint64_t lpages[1024];
++				uint64_t llen = ls->memory->getLength();
++				uint32_t ln = 0;
++				bool lok = llen <= sizeof(lpages) / sizeof(lpages[0]) * PAGE_SIZE;
++				for (uint64_t off = 0; lok && off < llen; off += PAGE_SIZE) {
++					IOByteCount seg = 0;
++					addr64_t pa = ls->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++					lok = pa != 0 && (pa & PAGE_MASK) == 0;
++					lpages[ln++] = pa;
++				}
++				lslot = lok ? sweet_gpu_map_surface(lkey, lpages, ln, PAGE_SIZE) : -1;
++			}
++			if (lslot < 0) {
++				ls->release();
++				continue;
++			}
++			const uint8_t *la = rec + 0x64 + 16 * l;
++			const uint8_t *lb = rec + 0xc4 + 16 * l;
++			int32_t lsx = (int32_t)get32(la, 0), lsy = (int32_t)get32(la, 4);
++			int32_t ldx = (int32_t)get32(lb, 0), ldy = (int32_t)get32(lb, 4);
++			int32_t lw = (int32_t)get32(lb, 8), lh = (int32_t)get32(lb, 12);
++			if (lw <= 0 || lh <= 0) {
++				lw = (int32_t)ls->width;
++				lh = (int32_t)ls->height;
++			}
++			if (lsx < 0) lsx = 0;
++			if (lsy < 0) lsy = 0;
++			ly[nl].slot = lslot;
++			ly[nl].kva = ldirty ? ls->kernelAddress() : 0;
++			ly[nl].offset = ls->offset;
++			ly[nl].w = ls->width;
++			ly[nl].h = ls->height;
++			ly[nl].pitch = ls->bytesPerRow;
++			ly[nl].sx = (uint32_t)lsx;
++			ly[nl].sy = (uint32_t)lsy;
++			ly[nl].dx = fdx + (uint32_t)((int64_t)ldx * fdw / fw);
++			ly[nl].dy = fdy + (uint32_t)((int64_t)ldy * fdh / fh);
++			ly[nl].dw = (uint32_t)((int64_t)lw * fdw / fw);
++			ly[nl].dh = (uint32_t)((int64_t)lh * fdh / fh);
++			if (ly[nl].dw == 0 || ly[nl].dh == 0) {
++				ls->release();
++				continue;
++			}
++			ls->release();
++			nl++;
++		}
++		if (nl == 0) {
++			return gpu_fallback(9, "no layer usable");
++		}
++		if (!fGPU) {
++			IOLockLock(fLock);
++			sweet_gpu_panel_stride(SWEET_FB_GPU_ROWBYTES);
++			fRowBytes = SWEET_FB_GPU_ROWBYTES;
++			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++			fGPU = true;
++			IOLockUnlock(fLock);
++			IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
++		}
++		uint32_t odx = 0, ody = 0, odw = 0, odh = 0;
++		int lrc = sweet_gpu_present_layers(ly, nl, fRowBytes, fCornerRadius, &odx, &ody, &odw, &odh);
++		if (lrc == 0) {
++			sweet_display_fit_x = (int)odx;
++			sweet_display_fit_y = (int)ody;
++			sweet_display_fit_w = (int)odw;
++			sweet_display_fit_h = (int)odh;
++			return true;
++		}
++		return gpu_fallback(10, "multi-layer GPU present failed");
+ 	}
+ 	while (!(mask & (1u << layer))) {
+ 		layer++;
