@@ -1,0 +1,20 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1070,7 +1070,16 @@
+ 		fRawLevel = 0;
+ 	} else {
+ 		alpha = scale256 >= 256 ? 0 : (256u - scale256);
+-		if (alpha > 236) {
++	/*
++	 * 软件调光是"往画面叠一张纯黑 + 不透明度 alpha 的贴图"（sweet_gpu.c display_dim_build），
++	 * 而 alpha = 256 - scale256、上限 236 ⇒ iOS 亮度接近 0 时全屏被 ~92% 不透明的黑盖住，
++	 * 观感就是"直接变黑"（而不是变暗），用户实测"白屏像闪光弹/整屏黑掉"即此事。
++	 * 这里把上限钳到 120（最暗 ≈53%），保证**任何亮度下画面都不会被涂成全黑**。
++	 * 代价：最暗档不够暗 —— 根治要靠硬件背光跟随亮度（见 docs/23，需 MDP-DMA 通路）。
++	 */
++	if (alpha > 120) {
++		alpha = 120;
++	}
+ 			alpha = 236;
+ 		}
+ 		fMillinits = (uint32_t)((clamped * 1000ULL) >> 16);
