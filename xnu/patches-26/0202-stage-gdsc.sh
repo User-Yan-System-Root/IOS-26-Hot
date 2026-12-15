@@ -1,0 +1,46 @@
+#!/bin/bash
+# 0202: kick mode 68-69 - force display GDSC on vs control, dump power domain, HS DCS + push
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0202-sweet-fb-gdsc.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0202: generated $OUT ($(wc -c < "$OUT") bytes)"
