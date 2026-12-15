@@ -1,0 +1,666 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -655,10 +655,19 @@
+ static int sweet_dsi_lpd;
+ static uint8_t sweet_dsi_hdr_extra;
+ 
++/* 0291: a pixel frame is ~30 k packets. send_mode() waits a fixed 400 us
++ * after every packet, which was sized for a 1.5 KB transfer; at 256 B the
++ * line time is ~2 us, so bulk mode cuts the window to 60 us and a whole
++ * frame costs ~2 s instead of ~12 s. Panel init keeps the long window.
++ */
++static int sweet_dsi_bulk;
++#define SWEET_DSI_BULK_DELAY_US	60
++
+ static void
+ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ {
+-	uint8_t pkt[48];
++	/* 0290: pixel packets are ~1.5 KB, the old 48 B cap made that impossible */
++	static uint8_t pkt[4224];
+ 	int len;
+ 
+ 	pkt[0] = dtype;
+@@ -785,7 +794,7 @@
+ 	sweet_dsi_delay(5);
+ 
+ 	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
+-	sweet_dsi_delay(400);
++	sweet_dsi_delay(sweet_dsi_bulk ? SWEET_DSI_BULK_DELAY_US : 400);
+ 
+ 	IOLog("SWEET TXCHK: d0=%02x len=%d st=%x fifo=%x to=%x lane=%x lc=%x clkst=%x\n",
+ 	    d[0], len, sweet_dsi_mr(SWEET_DSI0, 0x008),
+@@ -1054,6 +1063,525 @@
+     return adopt;
+ }
+ 
++/* 0288: put pixels into the panel's GRAM. Everything sent so far is a DCS
++ * command -- the 21-packet sequence has no 0x2C (write_mem_start) and 0x11
++ * wipes GRAM -- so the panel has never received a pixel. The FIFO path is a
++ * 256-byte window and vendor dsi_ctrl.c rejects DMA commands above SZ_4K, so
++ * bulk pixels have to go through the embedded-mode DMA engine: 0x048 = packet
++ * address, 0x04C = byte count, BIT28 in 0x03C, trigger 0x090. The bytes in
++ * memory are what the FIFO path feeds 0x17C (0287 header wording + DCS cmd).
++ * Staging sits in the fb tail slack [0x9E8000,0xA00000), off-screen, physical
++ * and reachable by the master that already scans that memory.
++ */
++static int sweet_fb_push;	/* sweetfb_push: 1 = pattern push at panel init */
++static int sweet_fb_pushloop;	/* sweetfb_pushloop: 1 = push every present() */
++static int sweet_fb_pfifoloop;	/* sweetfb_pfifoloop: 1 = FIFO-push real UI frames */
++static int sweet_fb_pfifon;	/* sweetfb_pfifon: presents between FIFO pushes */
++static uint64_t sweet_push_fbphys;
++static IOMemoryDescriptor *sweet_push_md;
++static void *sweet_push_va;
++static uint32_t sweet_push_pa;
++static int sweet_push_nopoll;	/* set when BIT28 turns out not to self-clear */
++
++#define SWEET_PUSH_SLACK	0x9E8000ULL	/* past even a 2400-row paint (0x9E4000) */
++#define SWEET_PUSH_CHUNK4K	4083u	/* payload bytes: +5 => 4088, 4-byte aligned */
++#define SWEET_PUSH_CHUNK64K	65523u	/* payload bytes: +5 => 65528, 4-byte aligned */
++#define SWEET_PUSH_W		1080u
++
++static void
++sweet_push_flush(void *addr, uint32_t len)
++{
++	uintptr_t b = (uintptr_t)addr & ~(uintptr_t)63;
++	uintptr_t e = ((uintptr_t)addr + len + 63u) & ~(uintptr_t)63;
++
++	for (; b < e; b += 64u) {
++		__asm__ __volatile__("dc civac, %0" : : "r"(b) : "memory");
++	}
++	__asm__ __volatile__("dsb sy" : : : "memory");
++}
++
++static bool
++sweet_push_open(void)
++{
++	uint64_t phys = (sweet_push_fbphys != 0) ? sweet_push_fbphys : 0x9C000000ULL;
++	IOMemoryMap *m;
++
++	if (sweet_push_va != NULL) {
++		return true;
++	}
++	sweet_push_md = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)(phys + SWEET_PUSH_SLACK), 0x18000, kIODirectionInOut);
++	if (sweet_push_md == NULL) {
++		IOLog("SWEET PUSH: staging md failed\n");
++		return false;
++	}
++	m = sweet_push_md->map();
++	if (m == NULL) {
++		IOLog("SWEET PUSH: staging map failed\n");
++		return false;
++	}
++	sweet_push_va = (void *)m->getVirtualAddress();
++	sweet_push_pa = (uint32_t)(phys + SWEET_PUSH_SLACK);
++	IOLog("SWEET PUSH: staging pa=%x va=%p\n", sweet_push_pa, sweet_push_va);
++	return sweet_push_va != NULL;
++}
++
++/* 0 = clean, 1 = sticky error re-asserted, 2 = BIT28 never dropped. */
++static uint32_t
++sweet_push_fire(uint32_t bytes)
++{
++	uint32_t dmactl;
++
++	sweet_dsi_mw(SWEET_DSI0, 0x050, sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);	/* TPG off: data comes from memory */
++	sweet_dsi_mw(SWEET_DSI0, 0x084, 0x00000044);
++	sweet_dsi_mw(SWEET_DSI0, 0x048, sweet_push_pa);
++	sweet_dsi_mw(SWEET_DSI0, 0x04C, bytes);
++	dmactl = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++	dmactl &= ~((1u << 24) | (1u << 29) | (1u << 26) | (0x3Fu << 16));
++	dmactl |= (1u << 28);
++	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
++	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x00C, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
++	if (sweet_push_nopoll) {
++		sweet_dsi_delay(90);	/* 65 KB at 1.1 GB/s, with margin */
++	} else {
++		for (uint32_t w = 0; w < 400u; w++) {
++			if ((sweet_dsi_mr(SWEET_DSI0, 0x03C) & (1u << 28)) == 0) {
++				break;
++			}
++			if (w == 399u) {
++				/* BIT28 is not a completion bit on this part;
++				 * stop paying 400 us per packet for it. */
++				sweet_push_nopoll = 1;
++				return 2;
++			}
++			sweet_dsi_delay(1);
++		}
++	}
++	if (sweet_dsi_mr(SWEET_DSI0, 0x008) & 0x7u) {
++		return 1;
++	}
++	return 0;
++}
++
++/* src == NULL paints red/green/blue bands; otherwise BGRA -> RGB888. */
++static void
++sweet_push_frame(uint32_t chunkpx, const uint32_t *src, uint32_t src_stride, uint32_t rows)
++{
++	uint8_t *st = (uint8_t *)sweet_push_va;
++	uint32_t row = 0, col = 0, pkts = 0, errs = 0, hung = 0;
++
++	if (!sweet_push_open()) {
++		return;
++	}
++	while (row < rows) {
++		uint32_t left = (rows - row) * SWEET_PUSH_W - col;
++		uint32_t npx = chunkpx;
++		uint32_t n;
++		uint8_t *d;
++		uint32_t rem;
++		uint32_t r;
++
++		if (npx > left) {
++			npx = left;
++		}
++		n = npx * 3u;
++		while (((n + 5u) & 3u) != 0u) {	/* WC/len must end 4-byte aligned */
++			n++;
++		}
++		st[0] = (uint8_t)((n + 1u) & 0xFF);	/* WC = payload + command byte */
++		st[1] = (uint8_t)(((n + 1u) >> 8) & 0xFF);
++		st[2] = 0x39;				/* DCS long write */
++		st[3] = 0xC0;				/* payload present | last */
++		st[4] = pkts ? 0x3C : 0x2C;		/* write_mem_continue / start */
++		d = st + 5;
++		rem = npx;
++		while (rem > 0) {
++			uint32_t take = SWEET_PUSH_W - col;
++
++			if (take > rem) {
++				take = rem;
++			}
++			if (src != NULL) {
++				const uint32_t *sp = src + (uint64_t)row * src_stride + col;
++				for (uint32_t i = 0; i < take; i++) {
++					uint32_t v = sp[i];
++					d[0] = (uint8_t)(v >> 16);
++					d[1] = (uint8_t)(v >> 8);
++					d[2] = (uint8_t)v;
++					d += 3;
++				}
++			} else {
++				uint8_t cr = 0, cg = 0, cb = 0;
++
++				if (row < rows / 3u) {
++					cr = 0xFF;
++				} else if (row < (rows * 2u) / 3u) {
++					cg = 0xFF;
++				} else {
++					cb = 0xFF;
++				}
++				for (uint32_t i = 0; i < take; i++) {
++					d[0] = cr;
++					d[1] = cg;
++					d[2] = cb;
++					d += 3;
++				}
++			}
++			col += take;
++			rem -= take;
++			if (col >= SWEET_PUSH_W) {
++				col = 0;
++				row++;
++			}
++		}
++		bzero(d, n - (uint32_t)(d - (st + 5)));
++		sweet_push_flush(st, n + 5u);
++		r = sweet_push_fire(n + 5u);
++		if (r == 1) {
++			errs++;
++		} else if (r == 2) {
++			hung++;
++		}
++		pkts++;
++	}
++	IOLog("SWEET PUSH: chunk=%u rows=%u pkts=%u err=%u hung=%u st=%x fifo=%x c3c=%x\n",
++	    chunkpx, rows, pkts, errs, hung, sweet_dsi_mr(SWEET_DSI0, 0x008),
++	    sweet_dsi_mr(SWEET_DSI0, 0x00C), sweet_dsi_mr(SWEET_DSI0, 0x03C));
++}
++
++/* 0290: 0x048 != 0 (memory-backed embedded DMA) hard-locks this SoC, so the
++ * pixels ride the command FIFO that already carries the 22 panel-init packets.
++ * One DCS long write per chunk: 0x2C opens the GRAM write, 0x3C continues it,
++ * the panel wraps on its own 1080-wide window (0x2A/0x2B already programmed).
++ *
++ * 0291: 0290 died on the FIRST pixel packet (d0=3c len=1544 st=3, fifo
++ * 11111010 -> 11111000) and never recovered. 1544 B is far past the 256 B
++ * FIFO command limit vendor dsi_ctrl.c enforces before it programs a packet,
++ * while all 22 init packets are <= 18 B and pass. 82 px = 1 (0x2C/0x3C) +
++ * 246 B payload = 247 B, +4 B header = 251, padded to 252 -- under the
++ * 256 B gate with margin. Smaller steps only multiply packets, so 82 is the
++ * ceiling; the rest of the ladder is there in case the real gate is lower.
++ */
++static uint32_t sweet_pf_chunk = 82u;
++/* 0293: the frame push is resumable. 0292 proved a full frame reaches GRAM
++ * (2527200 px, ok=30820 bad=0) but took 46 s, and doing that inside
++ * panel_init starves the boot thread until wdt_test=no_user_checkin reboots
++ * the box. The packet loop is now exposed as begin/batch/finish so the vsync
++ * thread can push a slice per tick while boot carries on normally.
++ */
++static uint32_t sweet_pf_done;
++static uint32_t sweet_pf_total;
++static uint32_t sweet_pf_ok;
++static uint32_t sweet_pf_bad;
++static uint32_t sweet_pf_consec;
++static uint32_t sweet_pf_mark;
++static int sweet_pf_running;
++static const uint32_t *sweet_pf_src;
++static uint32_t sweet_pf_stride;
++static uint32_t sweet_pf_rows;
++static uint32_t sweet_pfbg;	/* sweetfb_pfifobg: packets per vsync tick */
++static uint64_t sweet_pf_t_fill;
++static uint64_t sweet_pf_t_send;
++static uint32_t sweet_pf_t_n;
++
++static uint8_t sweet_pfbuf[1 + 82u * 3];
++
++/* 0292: 0291 put the whole frame into the panel (30820/30820, st=0) but took
++ * 68 s -- 2.2 ms per packet -- and the boot watchdog (wdt_test=
++ * no_user_checkin) expired while panel_init was stalled: one second after the
++ * push finished the kernel unmounted iOSRoot, printed done and did a clean
++ * MACH Reboot, so the image never stayed on screen. Nearly all of that cost
++ * is per-packet arm work only the FIRST packet needs (FIFO reset pulse, TPG
++ * rewrite, watermark read-modify-writes, three sticky clears, 5 us settle).
++ * Fast path: arm once, then per packet only
++ *   0x17C writes -> 0x04C length -> 0x03C | BIT28 -> clear STATUS -> 0x090.
++ */
++#define SWEET_DSI_PIX_DELAY_US	40
++
++static void
++sweet_dsi_pixel_arm(void)
++{
++	sweet_dsi_mw(SWEET_DSI0, 0x050,
++	    sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 1);
++	sweet_dsi_delay(2);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, (1u << 1) | (1u << 2) | (3u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x084, 0x00000044);
++	sweet_dsi_mw(SWEET_DSI0, 0x048, 0);
++}
++
++static uint32_t
++sweet_dsi_pixel_send(const uint8_t *d, int n)
++{
++	/* 252 B on the wire: 4 B header + 246 payload + 2 pad */
++	static uint8_t pkt[260];
++	uint32_t dmactl;
++	int len, i;
++
++	pkt[0] = (uint8_t)(n & 0xFF);
++	pkt[1] = (uint8_t)((n >> 8) & 0xFF);
++	pkt[2] = 0x39;
++	pkt[3] = 0xC0;
++	for (i = 0; i < n; i++) {
++		pkt[4 + i] = d[i];
++	}
++	len = 4 + n;
++	while (len & 3) {
++		pkt[len++] = 0xFF;
++	}
++	for (i = 0; i < len; i += 4) {
++		uint32_t w = (uint32_t)pkt[i] | ((uint32_t)pkt[i + 1] << 8) |
++		    ((uint32_t)pkt[i + 2] << 16) | ((uint32_t)pkt[i + 3] << 24);
++		sweet_dsi_mw(SWEET_DSI0, 0x17C, w);
++	}
++	if ((len / 4) & 1) {
++		sweet_dsi_mw(SWEET_DSI0, 0x17C, 0);
++	}
++	sweet_dsi_mw(SWEET_DSI0, 0x04C, (uint32_t)len);
++	dmactl = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++	dmactl |= (1u << 28);
++	dmactl &= ~((1u << 24) | (1u << 29) | (1u << 26));
++	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
++	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x00C, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
++	sweet_dsi_delay(SWEET_DSI_PIX_DELAY_US);
++	return sweet_dsi_mr(SWEET_DSI0, 0x008);
++}
++
++/* 0291: one boot, four widths. A failed probe wedges the FIFO (0290 showed
++ * every later packet failing too), so the failure path runs the same
++ * soft-reset + ctrl_init pair that tx_retry proved out.
++ */
++static uint32_t
++sweet_pf_probe_chunk(void)
++{
++	static const uint32_t ladder[4] = { 82u, 64u, 32u, 16u };
++	int k;
++
++	for (k = 0; k < 4; k++) {
++		uint32_t npx = ladder[k], i, st;
++		uint8_t *d = sweet_pfbuf + 1;
++
++		sweet_pfbuf[0] = 0x2C;
++		for (i = 0; i < npx; i++) {
++			d[i * 3] = 0;
++			d[i * 3 + 1] = 0;
++			d[i * 3 + 2] = 0;
++		}
++		sweet_dsi_bulk = 1;
++		sweet_dsi_send_mode(0x39, sweet_pfbuf, 1 + (int)npx * 3);
++		st = sweet_dsi_mr(SWEET_DSI0, 0x008);
++		IOLog("SWEET PFCAL: chunk=%u bytes=%u st=%x fifo=%x\n",
++		    npx, 1u + npx * 3u + 4u, st, sweet_dsi_mr(SWEET_DSI0, 0x00C));
++		sweet_dsi_bulk = 0;
++		if (st == 0) {
++			return npx;
++		}
++		sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++		sweet_dsi_ctrl_soft_reset();
++		sweet_dsi_ctrl_init();
++	}
++	return 0;
++}
++
++static void
++sweet_pf_begin(const uint32_t *src, uint32_t src_stride, uint32_t rows)
++{
++	uint32_t ck = sweet_pf_chunk;
++
++	if (ck == 0 || ck > 82u) {
++		ck = 82u;
++	}
++	if (src_stride == 0) {
++		src = NULL;
++	}
++	sweet_pf_src = src;
++	sweet_pf_stride = src_stride;
++	sweet_pf_rows = rows;
++	sweet_pf_total = rows * SWEET_PUSH_W;
++	sweet_pf_done = 0;
++	sweet_pf_ok = 0;
++	sweet_pf_bad = 0;
++	sweet_pf_consec = 0;
++	sweet_pf_mark = 0;
++	sweet_pf_running = 1;
++	/* 0291: ~30 k packets per frame would print 30 k TXCHK lines, so bulk
++	 * mode drops the per-packet probe; the ok/bad counters replace it.
++	 * 0292: arm the command engine once instead of once per packet.
++	 */
++	sweet_dsi_bulk = 1;
++	sweet_dsi_pixel_arm();
++}
++
++/* Push at most npkts packets (npkts == 0 means "to the end"), then return so
++ * the caller can give the CPU back. Returns 1 while work remains.
++ */
++static int
++sweet_pf_batch(uint32_t npkts)
++{
++	uint32_t ck = sweet_pf_chunk;
++	uint32_t sent = 0;
++
++	if (ck == 0 || ck > 82u) {
++		ck = 82u;
++	}
++	while (sweet_pf_running && sweet_pf_done < sweet_pf_total) {
++		uint32_t left = sweet_pf_total - sweet_pf_done;
++		uint32_t npx = (left > ck) ? ck : left;
++		uint8_t *d = sweet_pfbuf + 1;
++		uint32_t i, st;
++		uint64_t t0;
++
++		if (npkts != 0 && sent >= npkts) {
++			break;
++		}
++		t0 = mach_absolute_time();
++		sweet_pfbuf[0] = (sweet_pf_done == 0) ? 0x2C : 0x3C;
++		for (i = 0; i < npx; i++) {
++			uint32_t v, y = (sweet_pf_done + i) / SWEET_PUSH_W;
++
++			if (sweet_pf_src != NULL) {
++				v = sweet_pf_src[(uint64_t)y * sweet_pf_stride +
++				    (sweet_pf_done + i) % SWEET_PUSH_W];
++			} else if (y < sweet_pf_rows / 3u) {
++				v = 0x0000FFu;          /* red band */
++			} else if (y < (sweet_pf_rows * 2u) / 3u) {
++				v = 0x00FF00u;          /* green band */
++			} else {
++				v = 0xFF0000u;          /* blue band */
++			}
++			d[0] = (uint8_t)(v >> 16);
++			d[1] = (uint8_t)(v >> 8);
++			d[2] = (uint8_t)v;
++			d += 3;
++		}
++		if (sweet_pf_t_n < 512u) {
++			/* Raw mach ticks only: the tick rate is platform specific and
++			 * the absolute value is not needed to tell send from fill.
++			 */
++			uint64_t t1;
++			sweet_pf_t_fill += mach_absolute_time() - t0;
++			t1 = mach_absolute_time();
++			st = sweet_dsi_pixel_send(sweet_pfbuf, 1 + (int)npx * 3);
++			sweet_pf_t_send += mach_absolute_time() - t1;
++			sweet_pf_t_n++;
++			if (sweet_pf_t_n == 512u) {
++				uint64_t s_ns = 0, f_ns = 0;
++				absolutetime_to_nanoseconds(sweet_pf_t_send, &s_ns);
++				absolutetime_to_nanoseconds(sweet_pf_t_fill, &f_ns);
++				IOLog("SWEET PFMEAS: 512 pkts send=%llu ns fill=%llu ns\n",
++				    s_ns / 1000ull, f_ns / 1000ull);
++			}
++		} else {
++			st = sweet_dsi_pixel_send(sweet_pfbuf, 1 + (int)npx * 3);
++		}
++		if (st != 0) {
++			/* 0291 proved the fully armed path works for every packet;
++			 * when the fast path is refused, fall back to it and re-arm. */
++			sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++			sweet_dsi_ctrl_soft_reset();
++			sweet_dsi_send_mode(0x39, sweet_pfbuf, 1 + (int)npx * 3);
++			st = sweet_dsi_mr(SWEET_DSI0, 0x008);
++			if (st == 0) {
++				sweet_dsi_pixel_arm();
++			}
++		}
++		if (st == 0) {
++			sweet_pf_ok++;
++			sweet_pf_consec = 0;
++		} else {
++			sweet_pf_bad++;
++			sweet_pf_consec++;
++			sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++			if (sweet_pf_consec >= 16) {
++				IOLog("SWEET PFIFO: 16 consecutive errors, abort at %u/%u\n",
++				    sweet_pf_done, sweet_pf_total);
++				sweet_pf_running = 0;
++				break;
++			}
++		}
++		sweet_pf_done += npx;
++		sent++;
++		if (sweet_pf_done - sweet_pf_mark >= ck * 512u) {
++			sweet_pf_mark = sweet_pf_done;
++			IOLog("SWEET PFIFO: %u/%u ok=%u bad=%u st=%x fifo=%x\n",
++			    sweet_pf_done, sweet_pf_total, sweet_pf_ok, sweet_pf_bad,
++			    sweet_dsi_mr(SWEET_DSI0, 0x008),
++			    sweet_dsi_mr(SWEET_DSI0, 0x00C));
++		}
++	}
++	return sweet_pf_running && sweet_pf_done < sweet_pf_total;
++}
++
++static void
++sweet_pf_finish(void)
++{
++	static const uint8_t on = 0x29;
++
++	sweet_pf_running = 0;
++	sweet_dsi_bulk = 0;
++	IOLog("SWEET PFIFO: done %u/%u ok=%u bad=%u st=%x\n",
++	    sweet_pf_done, sweet_pf_total, sweet_pf_ok, sweet_pf_bad,
++	    sweet_dsi_mr(SWEET_DSI0, 0x008));
++	/* seq[21] sent 0x29 before a single pixel existed; repeat it now that
++	 * GRAM holds the frame so the panel latches and scans our content.
++	 */
++	sweet_dsi_send_mode(0x05, &on, 1);
++	sweet_dsi_delay(20000);
++	IOLog("SWEET PUSH: 0293 display on resent st=%x\n",
++	    sweet_dsi_mr(SWEET_DSI0, 0x008));
++}
++
++static void
++sweet_push_fifo_frame(const uint32_t *src, uint32_t src_stride, uint32_t rows)
++{
++	sweet_pf_begin(src, src_stride, rows);
++	(void)sweet_pf_batch(0);
++	sweet_pf_finish();
++}
++
++/* Both chunk sizes in one boot: 4K is what vendor code validates, 64K is
++ * what 60 fps needs; the screen keeps whatever landed last.
++ */
++static void
++sweet_push_boot(void)
++{
++	static int done;
++	int v = 0;
++
++	if (sweet_fb_push == 0 && PE_parse_boot_argn("sweetfb_push", &v, sizeof(v))) {
++		sweet_fb_push = v;
++	}
++	if (sweet_fb_push == 0 || done) {
++		return;
++	}
++	done = 1;
++	IOLog("SWEET PUSH: 0293 fifo push begin c3c=%x fifo=%x st=%x\n",
++	    sweet_dsi_mr(SWEET_DSI0, 0x03C), sweet_dsi_mr(SWEET_DSI0, 0x00C),
++	    sweet_dsi_mr(SWEET_DSI0, 0x008));
++	sweet_pf_chunk = sweet_pf_probe_chunk();
++	IOLog("SWEET PUSH: 0293 chunk=%u\n", sweet_pf_chunk);
++	if (sweet_pf_chunk != 0) {
++		if (sweet_pfbg != 0) {
++			/* 0293: only arm here; the vsync thread feeds packets so
++			 * the boot thread is never held past its watchdog window. */
++			sweet_pf_begin(NULL, 0, 2340u);
++			IOLog("SWEET PUSH: 0293 armed, %u pkts/tick of %u\n",
++			    sweet_pfbg, sweet_pf_total / sweet_pf_chunk);
++		} else {
++			sweet_push_fifo_frame(NULL, 0, 2340u);
++		}
++	}
++	IOLog("SWEET PUSH: 0293 fifo push begin returned\n");
++}
++
+ static void
+ sweet_dsi_panel_init(void)
+ {
+@@ -1072,6 +1600,8 @@
+ 		{ 0x39, 2,  { 0x35, 0x00 } },
+ 		{ 0x39, 3,  { 0xB7, 0x01, 0x4B } },
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++		/* 0288: the panel never got a column window; set 0..1079 explicitly. */
++		{ 0x39, 5,  { 0x2A, 0x00, 0x00, 0x04, 0x37 } },
+ 		{ 0x39, 5,  { 0x2B, 0x00, 0x00, 0x09, 0x23 } },
+ 		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
+ 		{ 0x39, 3,  { 0xFC, 0x5A, 0x5A } },
+@@ -1085,7 +1615,7 @@
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
+ 		{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
+ 		{ 0x39, 2,  { 0x53, 0x20 } },
+-		{ 0x39, 3,  { 0x51, 0x00, 0x00 } },
++		{ 0x39, 3,  { 0x51, 0x07, 0xFF } },
+ 		{ 0x39, 2,  { 0x55, 0x00 } },
+ 		{ 0x05, 2,  { 0x29, 0x00 } },
+ 	};
+@@ -1103,7 +1633,11 @@
+ 		}
+ 	}
+ 	{
+-		uint32_t rp = sweet_dsi_dcs_read(0x0A);
++		/* 0289: 0288 v3 shipped the push engine but nothing ever called it -
++	 * dead code. Fire it here, while the link is up for panel init.
++	 */
++	sweet_push_boot();
++	uint32_t rp = sweet_dsi_dcs_read(0x0A);
+ 		IOLog("SWEET RDPM cnt=%x data=%02x ctl=%08x\n",
+ 		    (unsigned)(rp >> 16), (unsigned)(rp & 0xFF), rp);
+ 	}
+@@ -1399,6 +1933,7 @@
+ 	}
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
++	sweet_push_fbphys = fPhys;	/* 0288: staging lives in this buffer's tail slack */
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+@@ -1673,6 +2208,29 @@
+ 	if (sweet_fb_revote != 0) {
+ 		IOLog("SWEET FB: dispcc revote every 1 s\n");
+ 	}
++	PE_parse_boot_argn("sweetfb_pushloop", &sweet_fb_pushloop, sizeof(sweet_fb_pushloop));
++	if (sweet_fb_pushloop != 0) {
++		IOLog("SWEET FB: 0288 push every present\n");
++	}
++	/* 0291: the FIFO path walks 30 k packets per frame, so pushing every
++	 * present() would stall the UI for seconds. sweetfb_pfifoloop=1 pushes
++	 * one real UI frame every sweetfb_pfifon presents (default 180 = ~3 s),
++	 * which proves the same kernel can paint live UI without another CI run.
++	 */
++	PE_parse_boot_argn("sweetfb_pfifoloop", &sweet_fb_pfifoloop, sizeof(sweet_fb_pfifoloop));
++	PE_parse_boot_argn("sweetfb_pfifon", &sweet_fb_pfifon, sizeof(sweet_fb_pfifon));
++	/* 0293: how many 82-px packets the vsync thread pushes per tick.
++	 * 1000 pkts ~ 1.5 s of FIFO writes, i.e. a whole frame in ~30 s while
++	 * the rest of boot proceeds normally. 0 = old blocking behaviour.
++	 */
++	sweet_pfbg = 1000;
++	PE_parse_boot_argn("sweetfb_pfifobg", &sweet_pfbg, sizeof(sweet_pfbg));
++	if (sweet_fb_pfifon <= 0) {
++		sweet_fb_pfifon = 180;
++	}
++	if (sweet_fb_pfifoloop != 0) {
++		IOLog("SWEET FB: 0291 fifo UI push every %d presents\n", sweet_fb_pfifon);
++	}
+ 	/*
+ 	 * 0235: probe the live MDSS/DSI state just before the paint block, re-arm
+ 	 * INTF1 autorefresh, paint magenta. sweetfb_topstub=1 also returns right
+@@ -1831,6 +2389,14 @@
+ 			IOLog("SWEET CLOCK: step %u colour %08x\n", step, c);
+ 		}
+ 	}
++	if (sweet_pf_running && sweet_pfbg != 0 && (count % 60) == 0) {
++		/* 0293: one slice per second of wall clock; finish() only after the
++		 * last packet so 0x29 is resent exactly once per frame.
++		 */
++		if (!sweet_pf_batch(sweet_pfbg)) {
++			sweet_pf_finish();
++		}
++	}
+ 	if (sweet_fb_revote != 0 && (count % 60) == 0) {
+ 		/*
+ 		 * Bring DISPCC back up the way shim/dsi.c mdss_power_on()+dispcc_clocks()
+@@ -8019,6 +8585,22 @@
+ 		}
+ 		s->release();
+ 	}
++	/* 0291: same pixels, but over the command FIFO that actually works. */
++	if (sweet_fb_pfifoloop != 0 && !fPowerOff && sweet_pf_chunk != 0) {
++		static int tick;
++		if (++tick >= sweet_fb_pfifon) {
++			tick = 0;
++			IOLog("SWEET PFUI: present %llu -> fifo frame chunk=%u\n",
++			    (unsigned long long)sweet_fb_swap_count, sweet_pf_chunk);
++			sweet_push_fifo_frame((const uint32_t *)fPixels,
++			    fRowBytes / 4u, fHeight);
++		}
++	}
++	/* 0288: the only path that puts real UI pixels in panel memory. */
++	if (sweet_fb_pushloop != 0 && !fPowerOff) {
++		sweet_push_frame(SWEET_PUSH_CHUNK64K, (const uint32_t *)fPixels,
++		    fRowBytes / 4u, fHeight);
++	}
+ }
+ 
+ bool
