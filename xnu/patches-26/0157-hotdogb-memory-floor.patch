@@ -1,0 +1,136 @@
+--- /dev/null
++++ b/bsd/kern/memory_floor.h
+@@ -0,0 +1,63 @@
++/*
++ * A floor under the memory limits launchd gives a few of the system's daemons. kern_exec.c applies it; it is kept here,
++ * apart, so that workbench/memory_floor_test.c runs it on the host.
++ *
++ * Apple's jetsam properties give lsd, the LaunchServices daemon, a limit of a few megabytes (16 MB while it is active,
++ * 12 MB while it is not, on the iPhone the OnePlus Nord 2 port read them from), and installd, pkd, fileproviderd and
++ * containermanagerd little more. A LaunchServices database built from nothing -- the first boot of a system image, an
++ * application installed from a file -- took lsd past that on that port: the kernel killed it for its limit
++ * (JETSAM_REASON_MEMORY_PERPROCESSLIMIT), the database was never finished, an application installed then did not
++ * start and PlugInKit's lookups failed. A limit of its own under the floor is raised to the floor; a process without
++ * one (-1 or 0: the system's) is left as it is, and so are whether the limit is fatal and the process's priority.
++ * After the OnePlus Nord 2 port of iOS (frxncyyy/ios-denniz, its piece 0732; APSL 2.0), which found lsd killed so.
++ *
++ *   boot-arg memfloor=MB   the floor, in megabytes (MEMORY_FLOOR_DEFAULT_MB when not given; 0: none)
++ */
++#ifndef MEMORY_FLOOR_H
++#define MEMORY_FLOOR_H
++
++#define MEMORY_FLOOR_DEFAULT_MB 128
++
++/* the daemons, by the name the kernel knows a process by (p_name, or p_comm when that is empty) */
++static const char *const memory_floor_names[] = { "lsd", "installd", "pkd", "fileproviderd", "containermanagerd",
++	"cellulard", "gamepolicyd", "usernotification", "nehelper", "appplaceholdersyncd",
++	"liveactivitiesd", "donotdisturbd", "symptomd", "bluetoothd" };
++
++static inline int
++memory_floor_for(const char *name)
++{
++	if (name == NULL) {
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(memory_floor_names) / sizeof(memory_floor_names[0]); i++) {
++		if (strcmp(name, memory_floor_names[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/*
++ * The limits of the process named NAME, *ACTIVE and *INACTIVE (megabytes), raised to FLOOR where they are its own (more
++ * than 0) and under it: 1 when one of them was, else 0 and both as they were.
++ */
++static inline int
++memory_floor_raise(const char *name, int32_t floor, int32_t *active, int32_t *inactive)
++{
++	int raised = 0;
++
++	if (floor <= 0 || !memory_floor_for(name)) {
++		return 0;
++	}
++	if (*active > 0 && *active < floor) {
++		*active = floor;
++		raised = 1;
++	}
++	if (*inactive > 0 && *inactive < floor) {
++		*inactive = floor;
++		raised = 1;
++	}
++	return raised;
++}
++
++#endif /* MEMORY_FLOOR_H */
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -180,6 +180,54 @@
+ 
+ #if CONFIG_MEMORYSTATUS
+ #include <sys/kern_memorystatus.h>
++#include "memory_floor.h"
++/*
++ * 守护进程内存下限（memory_floor.h），启动参数 memfloor=MB。
++ * 依据：HakiOS（APSL-2.0）bsd/kern/kern_exec.c 的同一机制；其注释记录该方案来自
++ * 一加 Nord 2 的 iOS 移植（frxncyyy/ios-denniz 0732）：Apple 的 jetsam 属性给 lsd 等守护进程
++ * 只有几 MB 的上限，内核据此把它们杀掉（JETSAM_REASON_MEMORY_PERPROCESSLIMIT），
++ * 表现为守护进程崩溃→重启循环（屏幕不停闪烁）。
++ * 这里把"进程自带的、低于 floor 的上限"抬到 floor。
++ */
++static TUNABLE(uint32_t, memory_floor_mb, "memfloor", MEMORY_FLOOR_DEFAULT_MB);
++static const char *
++memory_floor_name(proc_t p)
++{
++	return p->p_name[0] != 0 ? p->p_name : p->p_comm;
++}
++/* launchd 在 spawn 时给出的上限 */
++static void
++memory_floor_given(proc_t p, int32_t *active, int32_t *inactive)
++{
++	int32_t active_was = *active, inactive_was = *inactive;
++	if (memory_floor_raise(memory_floor_name(p), (int32_t)memory_floor_mb, active, inactive)) {
++		printf("memfloor: %s[%d]: its limits, %d MB active and %d MB inactive, raised to %d and %d MB\n",
++		    memory_floor_name(p), proc_getpid(p), active_was, inactive_was, *active, *inactive);
++	}
++}
++/*
++ * 进程通过 exec 变成守护进程时"继承"的上限 —— xpcproxy 由 launchd 以上限启动、随后 exec 成守护进程，
++ * 正是我们观察到的路径（exec xpcproxy -> cellulard/gamepolicyd/usernotification/nehelper ...）。
++ */
++static void
++memory_floor_kept(proc_t p)
++{
++	int32_t active = p->p_memstat_memlimit_active, inactive = p->p_memstat_memlimit_inactive;
++	int32_t active_was = active, inactive_was = inactive;
++	memlimit_options_t options = MEMLIMIT_OPTIONS_NONE;
++	if (!memory_floor_raise(memory_floor_name(p), (int32_t)memory_floor_mb, &active, &inactive)) {
++		return;
++	}
++	if (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_ACTIVE_FATAL) {
++		options |= MEMLIMIT_ACTIVE_FATAL;
++	}
++	if (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) {
++		options |= MEMLIMIT_INACTIVE_FATAL;
++	}
++	memorystatus_set_memlimits(p, active, inactive, options);
++	printf("memfloor: %s[%d]: the limits it came with, %d MB active and %d MB inactive, raised to %d and %d MB\n",
++	    memory_floor_name(p), proc_getpid(p), active_was, inactive_was, active, inactive);
++}
+ #endif
+ 
+ #include <IOKit/IOBSD.h>
+@@ -5325,9 +5373,12 @@
+ 				memlimit_options &= ~MEMLIMIT_INACTIVE_FATAL;
+ 				memlimit_active = -1;
+ 			}
++			memory_floor_given(p, &memlimit_active, &memlimit_inactive);
+ 			memorystatus_set_memlimits(p, memlimit_active, memlimit_inactive,
+ 			    memlimit_options);
+ 		}
++		} else {
++			memory_floor_kept(p);
+ 
+ 		/* Has jetsam relaunch behavior? */
+ 		if (imgp->ip_px_sa != NULL && (px_sa.psa_jetsam_flags & POSIX_SPAWN_JETSAM_RELAUNCH_BEHAVIOR_MASK)) {
