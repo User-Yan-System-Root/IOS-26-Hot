@@ -1,0 +1,67 @@
+#!/bin/bash
+# 0189: kick mode 18/19 - bring the DSI PHY and the 7nm PLL up, then push.
+# 0187 log: pll=00000000 (unlocked); byte/pclk gates on but nothing toggling.
+# Every earlier mode reused ABL's powered-but-dead link and only poked the frame
+# path, so at most one latched frame ever surfaced.
+# Mode 18: mdss power + PHY + PLL + dispcc clocks once, then stream/intf/flush.
+# Mode 19: same plus the DSI host re-arm (shim ctrl_init).
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0189-sweet-fb-phy.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0189: generated $OUT ($(wc -c < "$OUT") bytes)"
