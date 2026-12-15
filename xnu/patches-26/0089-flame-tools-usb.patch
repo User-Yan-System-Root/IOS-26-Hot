@@ -277,7 +277,7 @@ index 6cefbe8..ac07c2f 100644
 + *   +0x1000 ring bytes (offset of byte n = n % ring size)
 + * The next shim boot copies its tail to UFS (tools/flame-log-pull.sh rescue).
 + */
-+#define SWEET_MIRROR_PA         0xc8000000ULL    /* OnePlus 7T: mid bank, XNU does not manage it */
++#define SWEET_MIRROR_PA         0x1fe000000ULL
 +struct sweet_mirror_header {
 +	char magic[8];
 +	uint64_t total;
