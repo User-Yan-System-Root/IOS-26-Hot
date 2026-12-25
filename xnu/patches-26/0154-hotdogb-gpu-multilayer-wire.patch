@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -49,6 +49,20 @@
+@@ -49,6 +49,27 @@
  	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
  	uint32_t *out_dw, uint32_t *out_dh);
  void sweet_gpu_panel_stride(uint32_t stride);
@@ -18,6 +18,13 @@
 +};
 +extern "C" int sweet_gpu_present_layers(const struct sweet_layer *ly, unsigned nl, uint32_t fb_pitch,
 +    uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
++/* Panel geometry: same values bsd/dev/sweet_gpu.c uses for the GPU fit. */
++#ifndef PANEL_W
++#define PANEL_W 1080
++#endif
++#ifndef PANEL_H
++#define PANEL_H 2400
++#endif
  extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
  extern volatile uint32_t sweet_backlight_alpha;
  }
